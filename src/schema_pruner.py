@@ -58,16 +58,29 @@ class SchemaPruningReport(BaseModel):
 class SchemaPruner:
     """Ranks, selects, and prunes tables and columns to prevent context bloat and hallucinated joins."""
 
-    def __init__(self, target: str = "postgres"):
+    def __init__(
+        self,
+        target: str = "postgres",
+        graph: Optional[SchemaGraph] = None,
+        extra_edges: Optional[List[JoinEdge]] = None,
+    ):
         self.target = target.lower()
         self.inspector = SchemaInspector(target=self.target)
-        self.graph = SchemaGraph(target=self.target)
+        self.graph = graph or SchemaGraph(target=self.target, extra_edges=extra_edges)
         self.resolver = LiteralResolver(target=self.target)
+        self._all_tables_cache: Optional[List[str]] = None
 
     def prune(self, user_query: str, top_k_tables: int = 3) -> SchemaPruningReport:
         """Executes full Coarse Table Pruning and Fine Column Pruning for a query."""
         q_lower = user_query.lower()
         all_tables = self.inspector.get_table_names()
+
+        # Ensure newly discovered tables are registered in the graph adjacency
+        if all_tables != self._all_tables_cache:
+            self._all_tables_cache = all_tables
+            for t in all_tables:
+                if t not in self.graph._adjacency:
+                    self.graph._adjacency[t] = []
 
         # Step 1: Discover Grounded Literals via MCP
         grounded_literals = self.resolver.resolve_literals(user_query)
@@ -133,24 +146,28 @@ class SchemaPruner:
                 selected_table_names.append(item.table_name)
 
         if not selected_table_names:
-            # Fallback default: outlets and staff
-            selected_table_names = all_tables[:2]
-            for item in table_scores:
-                if item.table_name in selected_table_names:
-                    item.is_selected = True
+            # Smart fallback: select the highest scoring table (or first alphabetical if all 0)
+            if table_scores:
+                top_item = table_scores[0]
+                top_item.is_selected = True
+                selected_table_names = [top_item.table_name]
+            elif all_tables:
+                selected_table_names = [all_tables[0]]
 
         # Ensure join continuity: If two candidate tables need an intermediate bridge table, add it!
         if len(selected_table_names) >= 2:
-            path = self.graph.find_shortest_join_path(selected_table_names[0], selected_table_names[1])
-            if path:
-                for edge in path:
-                    for tbl in (edge.source_table, edge.target_table):
-                        if tbl not in selected_table_names and len(selected_table_names) < top_k_tables + 1:
-                            selected_table_names.append(tbl)
-                            for ts in table_scores:
-                                if ts.table_name == tbl:
-                                    ts.is_selected = True
-                                    ts.relevance_reasons.append("Bridge table for join path continuity")
+            for i in range(len(selected_table_names)):
+                for j in range(i + 1, len(selected_table_names)):
+                    path = self.graph.find_shortest_join_path(selected_table_names[i], selected_table_names[j])
+                    if path:
+                        for edge in path:
+                            for tbl in (edge.source_table, edge.target_table):
+                                if tbl not in selected_table_names and len(selected_table_names) < top_k_tables + 1:
+                                    selected_table_names.append(tbl)
+                                    for ts in table_scores:
+                                        if ts.table_name == tbl:
+                                            ts.is_selected = True
+                                            ts.relevance_reasons.append("Bridge table for join path continuity")
 
         # Step 3: Discover Active Join Paths between candidate tables
         discovered_paths: List[str] = []
@@ -204,7 +221,12 @@ class SchemaPruner:
                 is_literal_col = any(m.column_name == c_name and m.table_name == tbl for m in grounded_literals)
                 # Rule 5: Keep core domain attributes & important metrics
                 is_core = (
-                    c_name in {"state_name", "tier", "cluster_name", "position", "stage", "attendance_code", "attendance_date", "loan_product", "paid_amt", "payout_amt"}
+                    c_name in {
+                        "state_name", "tier", "cluster_name", "position", "stage",
+                        "attendance_code", "attendance_date", "loan_product",
+                        "paid_amt", "payout_amt", "requested_amt", "approved_amt",
+                        "sanctioned_amt", "dues_today", "overdue_accounts", "full_name"
+                    }
                     or c_name in important_metrics
                 )
 

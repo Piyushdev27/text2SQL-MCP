@@ -24,8 +24,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
-from src.config import Settings, get_settings
+from src.config import PROJECT_ROOT, Settings, get_settings
 from src.conversational_memory import ConversationalMemory, FollowupResolution
+from src.db_rule_store import DatabaseRule, DBRuleStore, RuleKind
 from src.debugger import ExecutionGroundedDebugger
 from src.hf_client import HuggingFaceClient, HuggingFaceInferenceError
 from src.langchain_prompts import (
@@ -35,6 +36,8 @@ from src.langchain_prompts import (
 )
 from src.langchain_tools import get_langchain_tool_map, get_langchain_tools
 from src.query_executor import MCPQueryExecutor
+from src.schema_discovery import DatabaseSchemaDiscovery
+from src.schema_inspector import SchemaInspector
 from src.sql_generator import SQLGenerator
 
 logger = logging.getLogger(__name__)
@@ -166,6 +169,17 @@ class LangChainText2SQLAgent:
         self.chat_model = HuggingFaceChatModel()
         self.prompt_template = get_text2sql_prompt_template()
 
+        # Database-specific rule store and automatic rule discovery
+        self.rule_store = DBRuleStore(PROJECT_ROOT / "db_rules.json")
+        self.rule_store.load()
+        try:
+            inspector = SchemaInspector(target="postgres", settings=self.settings)
+            self.discovery = DatabaseSchemaDiscovery(self.rule_store, inspector)
+            db_key = f"postgres:{self.settings.postgres_db}:{self.settings.postgres_schema}"
+            self.discovery.discover_and_persist(db_key=db_key)
+        except Exception as exc:
+            logger.debug("Automatic database rule discovery skipped: %s", exc)
+
     def run(self, user_query: str, target: str = "postgres") -> AgentExecutionResult:
         """Synchronously executes the end-to-end agentic workflow."""
         t0 = time.time()
@@ -201,13 +215,13 @@ class LangChainText2SQLAgent:
             tool_records.append({
                 "tool": "prune_schema",
                 "input": {"query": active_query, "target": target},
-                "output_tables": prune_data.get("selected_tables", []),
+                "output_tables": prune_data.get("candidate_tables", []),
             })
 
-        candidate_tables: List[str] = prune_data.get("selected_tables", [])
+        candidate_tables: List[str] = prune_data.get("candidate_tables", [])
         if not candidate_tables and followup_res.is_followup and followup_res.inherited_tables:
             candidate_tables = list(followup_res.inherited_tables)
-        pruned_schema_md: str = prune_data.get("markdown_schema", "")
+        pruned_schema_md: str = prune_data.get("compact_schema_markdown", "")
 
         # -------------------------------------------------------------
         # Step 3: Categorical Literal Grounding (Tool: resolve_categorical_literals)
@@ -234,21 +248,25 @@ class LangChainText2SQLAgent:
             steps.append("Searching shortest relational join paths in knowledge graph (find_join_path)")
             join_tool = self.tool_map.get("find_join_path")
             if join_tool:
-                for i in range(len(candidate_tables) - 1):
-                    src_tbl = candidate_tables[i]
-                    tgt_tbl = candidate_tables[i + 1]
-                    join_res = join_tool.invoke({
-                        "source_table": src_tbl,
-                        "target_table": tgt_tbl,
-                        "target": target,
-                    })
-                    if join_res.get("found"):
-                        join_paths.append(join_res.get("join_condition", ""))
-                        tool_records.append({
-                            "tool": "find_join_path",
-                            "input": {"source": src_tbl, "target": tgt_tbl},
-                            "join": join_res.get("join_condition"),
+                for i in range(len(candidate_tables)):
+                    for j in range(i + 1, len(candidate_tables)):
+                        src_tbl = candidate_tables[i]
+                        tgt_tbl = candidate_tables[j]
+                        join_res = join_tool.invoke({
+                            "source_table": src_tbl,
+                            "target_table": tgt_tbl,
+                            "target": target,
                         })
+                        if join_res.get("found_path"):
+                            preds = join_res.get("join_predicates", [])
+                            for pred in preds:
+                                if pred not in join_paths:
+                                    join_paths.append(pred)
+                            tool_records.append({
+                                "tool": "find_join_path",
+                                "input": {"source": src_tbl, "target": tgt_tbl},
+                                "joins": preds,
+                            })
 
         # -------------------------------------------------------------
         # Step 5: Metric & Documentation Grounding (Tool: get_metric_definitions)
@@ -288,7 +306,12 @@ class LangChainText2SQLAgent:
 
         # If LLM offline or empty, utilize adaptive generator
         if not generated_sql or generated_sql.startswith("-- LLM inference offline"):
-            gen_res = self.generator.generate_improved_sql(active_query, target=target)
+            gen_res = self.generator.generate_improved_sql(
+                active_query,
+                target=target,
+                candidate_tables=candidate_tables,
+                join_paths=join_paths,
+            )
             generated_sql = gen_res.generated_sql
 
         # -------------------------------------------------------------

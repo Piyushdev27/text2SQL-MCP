@@ -36,6 +36,56 @@ SUPPORTED_DIALECTS: Set[str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Month and Date Extraction Helpers
+# ---------------------------------------------------------------------------
+
+_MONTH_NAMES: Dict[str, int] = {
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4,
+    "jun": 6, "jul": 7, "aug": 8,
+    "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _extract_month_year(question: str) -> tuple[int, int]:
+    """Extracts (month, year) from natural language query, defaulting sensibly if absent."""
+    q = question.lower()
+
+    # 1. Look for Month Name + Year (e.g. 'October 2026', 'March 2025')
+    for mname, mnum in _MONTH_NAMES.items():
+        pattern = rf"\b{mname}\b.*?(\d{{4}})"
+        match = re.search(pattern, q)
+        if match:
+            return mnum, int(match.group(1))
+
+    # 2. Look for Year + Month Name (e.g. '2026 October')
+    for mname, mnum in _MONTH_NAMES.items():
+        pattern = rf"(\d{{4}}).*?\b{mname}\b"
+        match = re.search(pattern, q)
+        if match:
+            return mnum, int(match.group(1))
+
+    # 3. Look for YYYY-MM
+    iso_match = re.search(r"\b(\d{4})-(0?[1-9]|1[0-2])\b", q)
+    if iso_match:
+        return int(iso_match.group(2)), int(iso_match.group(1))
+
+    # 4. Look for just Month Name with year in question or 2026 default
+    for mname, mnum in _MONTH_NAMES.items():
+        if re.search(rf"\b{mname}\b", q):
+            yr_match = re.search(r"\b(20\d{2})\b", q)
+            year = int(yr_match.group(1)) if yr_match else 2026
+            return mnum, year
+
+    # 5. Default year mentioned in question or 2026
+    yr_match = re.search(r"\b(20\d{2})\b", q)
+    year = int(yr_match.group(1)) if yr_match else 2026
+    return 6, year
+
+
 def normalize_dialect(raw_dialect: str) -> str:
     """Normalizes and validates SQL dialect against allowlist."""
     norm = raw_dialect.lower().strip()
@@ -575,8 +625,62 @@ class CTEPlanner:
         question: str,
         target_dialect: Optional[str] = None,
     ) -> LogicPlan:
-        """Constructs a CTE plan preserving the total staff denominator and counting June attendance."""
+        """Constructs a CTE plan preserving the total staff denominator and counting attendance for requested period."""
         dialect = target_dialect or self.target_dialect
+        month, year = _extract_month_year(question)
+        month_start = f"{year:04d}-{month:02d}-01"
+        if month == 12:
+            next_month_start = f"{year + 1:04d}-01-01"
+        else:
+            next_month_start = f"{year:04d}-{month + 1:02d}-01"
+
+        month_name = [k for k, v in _MONTH_NAMES.items() if v == month and len(k) > 3][0].capitalize()
+        cte_name = f"{month_name.lower()}_present_staff"
+
+        q_lower = question.lower()
+        is_count_query = (
+            any(tok in q_lower for tok in ("how many", "count ", "number of", "total staff present"))
+            and not any(tok in q_lower for tok in ("rate", "%", "percentage", "ratio"))
+        )
+
+        step_attendance = CTEPlanStep(
+            step_name=cte_name,
+            purpose=f"Count distinct staff members marked present at least once in {month_name} {year}",
+            input_tables=["staff_attendance"],
+            required_columns=["staff_no", "attendance_date", "attendance_code"],
+            filters=[
+                f"attendance_date >= '{month_start}'",
+                f"attendance_date < '{next_month_start}'",
+                "attendance_code = 'PR'",
+            ],
+            grouping_dimensions=[],
+            aggregation_logic="COUNT(DISTINCT staff_no)",
+            mathematical_calculations="Distinct employee attendance counting",
+            dependencies=[],
+            expected_output_grain="single_row_aggregate",
+            columns_produced=["present_staff_count"],
+            sql_fragment=(
+                f"SELECT COUNT(DISTINCT staff_no) AS present_staff_count\n"
+                f"FROM staff_attendance\n"
+                f"WHERE attendance_date >= '{month_start}' AND attendance_date < '{next_month_start}'\n"
+                f"  AND attendance_code = 'PR'"
+            ),
+        )
+
+        if is_count_query:
+            plan = LogicPlan(
+                query=question,
+                target_dialect=dialect,
+                strategy=f"Count distinct staff members marked present (PR) in {month_name} {year}.",
+                cte_steps=[step_attendance],
+                final_select=f"SELECT present_staff_count AS total_present_staff FROM {cte_name}",
+                expected_output_grain="single_row_aggregate",
+                dialect_functions_used=["COUNT(DISTINCT)"],
+                validation_notes=f"Calculated distinct staff present in {month_name} {year}.",
+                planner_backend="rule_based",
+            )
+            self.validator.validate_plan(plan)
+            return plan
 
         step1 = CTEPlanStep(
             step_name="all_staff_denominator",
@@ -596,49 +700,25 @@ class CTEPlanner:
             ),
         )
 
-        step2 = CTEPlanStep(
-            step_name="june_present_staff",
-            purpose="Count distinct staff members marked present at least once in June 2026",
-            input_tables=["staff_attendance"],
-            required_columns=["staff_no", "attendance_date", "attendance_code"],
-            filters=[
-                "attendance_date >= '2026-06-01'",
-                "attendance_date < '2026-07-01'",
-                "attendance_code = 'PR'",
-            ],
-            grouping_dimensions=[],
-            aggregation_logic="COUNT(DISTINCT staff_no)",
-            mathematical_calculations="Distinct employee attendance counting",
-            dependencies=[],
-            expected_output_grain="single_row_aggregate",
-            columns_produced=["present_staff_count"],
-            sql_fragment=(
-                "SELECT COUNT(DISTINCT staff_no) AS present_staff_count\n"
-                "FROM staff_attendance\n"
-                "WHERE attendance_date >= '2026-06-01' AND attendance_date < '2026-07-01'\n"
-                "  AND attendance_code = 'PR'"
-            ),
-        )
-
         final_select = (
             "SELECT \n"
             "    ROUND(\n"
             "        (p.present_staff_count * 100.0) / NULLIF(d.total_staff_count, 0),\n"
             "        2\n"
             "    ) AS attendance_rate\n"
-            "FROM all_staff_denominator d\n"
-            "CROSS JOIN june_present_staff p"
+            f"FROM all_staff_denominator d\n"
+            f"CROSS JOIN {cte_name} p"
         )
 
         plan = LogicPlan(
             query=question,
             target_dialect=dialect,
-            strategy="Separate total staff denominator CTE from June attendance numerator CTE to prevent LEFT JOIN filter leakage.",
-            cte_steps=[step1, step2],
+            strategy=f"Separate total staff denominator CTE from {month_name} {year} attendance numerator CTE to prevent LEFT JOIN filter leakage.",
+            cte_steps=[step1, step_attendance],
             final_select=final_select,
             expected_output_grain="single_row_aggregate",
             dialect_functions_used=["ROUND", "NULLIF", "COUNT(DISTINCT)"],
-            validation_notes="Prevents WHERE filter leakage on absent staff members.",
+            validation_notes=f"Prevents WHERE filter leakage on absent staff members for {month_name} {year}.",
             planner_backend="rule_based",
         )
 
@@ -815,8 +895,14 @@ class CTEPlanner:
             direct_sql = "SELECT loan_product, COUNT(*) AS total_applications FROM individual_loans GROUP BY loan_product ORDER BY total_applications DESC;"
             grain = "loan_product_aggregate"
         else:
-            direct_sql = "SELECT * FROM outlets LIMIT 10;"
-            grain = "table_records"
+            for tbl_hint in ("overdue_daily", "outlet_targets", "group_loans", "individual_loans", "staff_attendance", "staff"):
+                if any(w in q_lower for w in tbl_hint.split("_")):
+                    direct_sql = f"SELECT * FROM {tbl_hint} LIMIT 10;"
+                    grain = f"{tbl_hint}_record"
+                    break
+            else:
+                direct_sql = "SELECT * FROM outlets LIMIT 10;"
+                grain = "table_records"
 
         return LogicPlan(
             query=question,
@@ -846,6 +932,121 @@ class CTEPlanner:
         resolved_lits = getattr(schema_context, "resolved_literals", None) or []
         join_rels = list(getattr(schema_context, "join_relationships", None) or [])
         nested_hints = list(getattr(schema_context, "nested_field_hints", None) or [])
+
+        # Check if multi-table join and aggregation/grouping is requested
+        if len(ctx_tables) >= 2 and join_rels:
+            primary_tbl = ctx_tables[0]
+            secondary_tbl = ctx_tables[1]
+            join_pred = join_rels[0]
+
+            # Detect grouping dimension
+            group_col = None
+            group_name = None
+            if "state" in q_lower:
+                group_col = f"{secondary_tbl}.state_name" if "outlet" in secondary_tbl else f"{primary_tbl}.state_name"
+                group_name = "state_name"
+            elif "cluster" in q_lower:
+                group_col = f"{secondary_tbl}.cluster_name" if "outlet" in secondary_tbl else f"{primary_tbl}.cluster_name"
+                group_name = "cluster_name"
+            elif "tier" in q_lower:
+                group_col = f"{secondary_tbl}.tier" if "outlet" in secondary_tbl else f"{primary_tbl}.tier"
+                group_name = "tier"
+            elif "position" in q_lower:
+                group_col = f"{primary_tbl}.position"
+                group_name = "position"
+            elif "product" in q_lower:
+                group_col = f"{primary_tbl}.loan_product"
+                group_name = "loan_product"
+            elif "scheme" in q_lower:
+                group_col = f"{primary_tbl}.scheme"
+                group_name = "scheme"
+            elif "stage" in q_lower:
+                group_col = f"{primary_tbl}.stage"
+                group_name = "stage"
+
+            # Detect aggregation measure
+            measure_expr = None
+            measure_alias = None
+            if any(w in q_lower for w in ("disbursed", "payout", "paid", "disbursement")):
+                if "group" in primary_tbl:
+                    measure_expr = f"SUM({primary_tbl}.paid_amt)"
+                    measure_alias = "total_disbursed"
+                elif "individual" in primary_tbl:
+                    measure_expr = f"SUM({primary_tbl}.payout_amt)"
+                    measure_alias = "total_payout"
+                else:
+                    measure_expr = f"SUM({primary_tbl}.paid_amt)"
+                    measure_alias = "total_disbursed"
+            elif "approved" in q_lower:
+                measure_expr = f"SUM({primary_tbl}.approved_amt)"
+                measure_alias = "total_approved"
+            elif "requested" in q_lower:
+                measure_expr = f"SUM({primary_tbl}.requested_amt)"
+                measure_alias = "total_requested"
+            elif "sanctioned" in q_lower:
+                measure_expr = f"SUM({primary_tbl}.sanctioned_amt)"
+                measure_alias = "total_sanctioned"
+            elif any(w in q_lower for w in ("due", "overdue")):
+                measure_expr = f"SUM({primary_tbl}.dues_today)"
+                measure_alias = "total_dues"
+            elif any(w in q_lower for w in ("count", "how many", "number of")):
+                measure_expr = "COUNT(*)"
+                measure_alias = "total_count"
+            elif any(w in q_lower for w in ("sum", "total", "amount")):
+                if "group" in primary_tbl:
+                    measure_expr = f"SUM({primary_tbl}.paid_amt)"
+                    measure_alias = "total_amount"
+                elif "individual" in primary_tbl:
+                    measure_expr = f"SUM({primary_tbl}.payout_amt)"
+                    measure_alias = "total_amount"
+                else:
+                    measure_expr = "COUNT(*)"
+                    measure_alias = "total_count"
+
+            all_filters = []
+            for lit in resolved_lits:
+                lpred = getattr(lit, "sql_predicate", None) or (lit.get("sql_predicate") if isinstance(lit, dict) else None)
+                ltbl = getattr(lit, "table_name", None) or (lit.get("table_name") if isinstance(lit, dict) else None)
+                if lpred and (ltbl in (primary_tbl, secondary_tbl) or not ltbl):
+                    all_filters.append(lpred)
+            where_clause = f" WHERE {' AND '.join(all_filters)}" if all_filters else ""
+
+            if group_col and measure_expr:
+                joined_sql = (
+                    f"SELECT {group_col}, {measure_expr} AS {measure_alias}\n"
+                    f"FROM {primary_tbl}\n"
+                    f"JOIN {secondary_tbl} ON {join_pred}"
+                    f"{where_clause}\n"
+                    f"GROUP BY {group_col}\n"
+                    f"ORDER BY {measure_alias} DESC"
+                )
+                step = CTEPlanStep(
+                    step_name="grouped_joined_summary",
+                    purpose=f"Aggregate {measure_alias} across {primary_tbl} joined with {secondary_tbl} grouped by {group_name}",
+                    input_tables=[primary_tbl, secondary_tbl],
+                    required_columns=[group_col, measure_expr],
+                    filters=all_filters,
+                    grouping_dimensions=[group_col],
+                    aggregation_logic=measure_expr,
+                    mathematical_calculations="Grouped summation with join",
+                    dependencies=[],
+                    expected_output_grain=f"{group_name}_aggregate",
+                    columns_produced=[group_name, measure_alias],
+                    sql_fragment=joined_sql,
+                )
+                plan = LogicPlan(
+                    query=question,
+                    target_dialect=dialect,
+                    strategy=f"Join {primary_tbl} with {secondary_tbl} on {join_pred} and group by {group_name}.",
+                    cte_steps=[step],
+                    final_select="SELECT * FROM grouped_joined_summary",
+                    expected_output_grain=f"{group_name}_aggregate",
+                    dialect_functions_used=["SUM", "GROUP BY"],
+                    validation_notes=f"Joined {primary_tbl} with {secondary_tbl}.",
+                    planner_backend="schema_linked_join",
+                )
+                self.validator.validate_plan(plan)
+                return plan
 
         selectable_cols: List[str] = []
         required_cols: List[str] = []

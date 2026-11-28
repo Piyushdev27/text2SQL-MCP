@@ -140,10 +140,25 @@ LENDING_RELATIONAL_EDGES: List[JoinEdge] = [
 class SchemaGraph:
     """Graph manager for relational database schema linking and join path discovery."""
 
-    def __init__(self, target: str = "postgres"):
+    def __init__(
+        self,
+        target: str = "postgres",
+        extra_edges: Optional[List[JoinEdge]] = None,
+        extra_table_names: Optional[List[str]] = None,
+        tables: Optional[Dict[str, TableMetadata]] = None,
+        edges: Optional[List[JoinEdge]] = None,
+    ):
         self.target = target.lower()
-        self.tables = LENDING_TABLES_METADATA
-        self.edges = LENDING_RELATIONAL_EDGES
+        self.tables = dict(tables) if tables is not None else dict(LENDING_TABLES_METADATA)
+        base_edges = list(edges if edges is not None else LENDING_RELATIONAL_EDGES)
+        if extra_edges:
+            existing_preds = {e.join_predicate for e in base_edges}
+            for ee in extra_edges:
+                if ee.join_predicate not in existing_preds:
+                    base_edges.append(ee)
+                    existing_preds.add(ee.join_predicate)
+        self.edges = base_edges
+        self._extra_table_names = list(extra_table_names or [])
         self._adjacency: Dict[str, List[Tuple[str, JoinEdge]]] = {}
         self._build_adjacency()
 
@@ -151,8 +166,16 @@ class SchemaGraph:
         """Constructs bidirectional graph adjacency representation."""
         for t in self.tables:
             self._adjacency[t] = []
+        for t in self._extra_table_names:
+            if t not in self._adjacency:
+                self._adjacency[t] = []
 
         for edge in self.edges:
+            if edge.source_table not in self._adjacency:
+                self._adjacency[edge.source_table] = []
+            if edge.target_table not in self._adjacency:
+                self._adjacency[edge.target_table] = []
+
             # Forward edge
             self._adjacency[edge.source_table].append((edge.target_table, edge))
             # Reverse edge (invert predicate if traversed backwards)
@@ -164,6 +187,26 @@ class SchemaGraph:
                 target_column=edge.source_column,
                 relationship="one-to-many" if edge.relationship == "many-to-one" else "many-to-one",
                 join_predicate=rev_predicate,
+            )
+            self._adjacency[edge.target_table].append((edge.source_table, rev_edge))
+
+    def add_edge(self, edge: JoinEdge) -> None:
+        """Dynamically adds a join edge to the schema graph."""
+        if edge.join_predicate not in {e.join_predicate for e in self.edges}:
+            self.edges.append(edge)
+            if edge.source_table not in self._adjacency:
+                self._adjacency[edge.source_table] = []
+            if edge.target_table not in self._adjacency:
+                self._adjacency[edge.target_table] = []
+            self._adjacency[edge.source_table].append((edge.target_table, edge))
+            rev_pred = f"{edge.target_table}.{edge.target_column} = {edge.source_table}.{edge.source_column}"
+            rev_edge = JoinEdge(
+                source_table=edge.target_table,
+                source_column=edge.target_column,
+                target_table=edge.source_table,
+                target_column=edge.source_column,
+                relationship="one-to-many" if edge.relationship == "many-to-one" else "many-to-one",
+                join_predicate=rev_pred,
             )
             self._adjacency[edge.target_table].append((edge.source_table, rev_edge))
 

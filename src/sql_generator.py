@@ -471,6 +471,8 @@ MANDATORY RULES:
         question: str,
         target: Optional[str] = None,
         use_hf: Optional[bool] = None,
+        candidate_tables: Optional[List[str]] = None,
+        join_paths: Optional[List[str]] = None,
     ) -> GenerationResult:
         """Generates a Semantically Guarded SQL query protecting grain, denominators, and safe math.
 
@@ -489,6 +491,14 @@ MANDATORY RULES:
 
         # Step 1: Two-Stage Schema Linking (compact, pruned schema context)
         retrieved_schema = self.get_schema_context(question, target=final_target)
+        if candidate_tables:
+            if retrieved_schema is None:
+                from src.schema_context_builder import SchemaContext
+                retrieved_schema = SchemaContext(query=question, target_dialect=dialect)
+            retrieved_schema.selected_table_names = list(candidate_tables)
+            if join_paths:
+                retrieved_schema.join_relationships = list(join_paths)
+
         schema_context_text = (
             retrieved_schema.rendered_markdown
             if retrieved_schema and retrieved_schema.rendered_markdown

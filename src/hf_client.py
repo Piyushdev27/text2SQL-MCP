@@ -177,26 +177,27 @@ class HuggingFaceClient:
         # 1. Strip reasoning blocks if present (<think>...</think>)
         text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
 
-        # 2. Extract from SQRL <answer>...</answer> action blocks
-        answer_match = re.search(r"<answer>\s*([\s\S]*?)\s*</answer>", text, re.IGNORECASE)
-        if answer_match:
-            candidate = answer_match.group(1).strip()
-            # If answer contains code fences inside, extract from within them
-            code_fence = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", candidate, re.IGNORECASE)
-            if code_fence:
-                candidate = code_fence.group(1).strip()
-            if candidate:
-                return candidate.rstrip(";") + ";"
+        # 2. Extract from SQRL <answer>...</answer> action blocks (pick final answer if multiple)
+        answers = re.findall(r"<answer>\s*([\s\S]*?)\s*</answer>", text, re.IGNORECASE)
+        if answers:
+            for ans in reversed(answers):
+                candidate = ans.strip()
+                code_fence = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", candidate, re.IGNORECASE)
+                if code_fence:
+                    candidate = code_fence.group(1).strip()
+                if candidate:
+                    return candidate.rstrip(";") + ";"
 
-        # 3. Extract from SQRL <sql>...</sql> exploration blocks
-        sql_tag_match = re.search(r"<sql>\s*([\s\S]*?)\s*</sql>", text, re.IGNORECASE)
-        if sql_tag_match:
-            candidate = sql_tag_match.group(1).strip()
-            code_fence = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", candidate, re.IGNORECASE)
-            if code_fence:
-                candidate = code_fence.group(1).strip()
-            if candidate:
-                return candidate.rstrip(";") + ";"
+        # 3. Extract from SQRL <sql>...</sql> exploration blocks (fallback if final <answer> missing)
+        sqls = re.findall(r"<sql>\s*([\s\S]*?)\s*</sql>", text, re.IGNORECASE)
+        if sqls:
+            for s in reversed(sqls):
+                candidate = s.strip()
+                code_fence = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", candidate, re.IGNORECASE)
+                if code_fence:
+                    candidate = code_fence.group(1).strip()
+                if candidate:
+                    return candidate.rstrip(";") + ";"
 
         # 4. Match ```sql ... ``` or ``` ... ```
         sql_match = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
@@ -220,4 +221,8 @@ class HuggingFaceClient:
             return match_stmt.group(1).strip()
 
         return text
+
+
+# Module-level convenience alias
+extract_sql = HuggingFaceClient.extract_sql
 
