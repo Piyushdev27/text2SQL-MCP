@@ -800,8 +800,11 @@ class CTEPlanner:
                 resolved_lits = getattr(schema_context, "resolved_literals", None) or []
 
                 selectable_cols: List[str] = []
-                if candidate_sections:
-                    primary_sec = candidate_sections[0]
+                primary_sec = next(
+                    (s for s in candidate_sections if getattr(s, "table_name", None) == primary_table),
+                    None,
+                )
+                if primary_sec:
                     for col in getattr(primary_sec, "selected_columns", []):
                         cname = getattr(col, "column_name", getattr(col, "path", ""))
                         if cname and cname not in selectable_cols:
@@ -832,8 +835,9 @@ class CTEPlanner:
                     cols_str = ", ".join(selectable_cols[:8]) if selectable_cols else "*"
                     order_by = ""
                     if primary_table == "outlets":
-                        if not selectable_cols or len(selectable_cols) < 3:
-                            cols_str = "outlet_code, outlet_name, state_name, cluster_name, tier"
+                        outlet_valid_cols = {"outlet_code", "outlet_name", "state_name", "cluster_name", "tier", "opened_on", "zone_name", "group_portfolio", "indiv_portfolio"}
+                        valid_outlets = [c for c in selectable_cols if c in outlet_valid_cols]
+                        cols_str = ", ".join(valid_outlets[:8]) if valid_outlets else "outlet_code, outlet_name, state_name, cluster_name, tier"
                         order_by = " ORDER BY outlet_name"
                     elif primary_table == "staff":
                         order_by = " ORDER BY staff_no"
@@ -1050,8 +1054,11 @@ class CTEPlanner:
 
         selectable_cols: List[str] = []
         required_cols: List[str] = []
-        if candidate_sections:
-            primary_sec = candidate_sections[0]
+        primary_sec = next(
+            (s for s in candidate_sections if getattr(s, "table_name", None) == primary_table),
+            None,
+        )
+        if primary_sec:
             for col in getattr(primary_sec, "selected_columns", []):
                 cpath = getattr(col, "path", "")
                 cname = getattr(col, "column_name", cpath)

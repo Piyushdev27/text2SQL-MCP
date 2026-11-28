@@ -223,6 +223,19 @@ class TestMultiSubjectTableSelection:
         report = pruner.prune("list all the deccan outlets", top_k_tables=3)
         assert "outlets" in report.candidate_tables
 
+    def test_t1_eastern_region_selects_outlets_without_column_contamination(self):
+        """Query 'list all T1 from eastern region' selects outlets and does not project loan columns."""
+        agent = LangChainText2SQLAgent()
+        if agent.chat_model.hf_client:
+            agent.chat_model.hf_client._circuit_broken = True
+
+        res = agent.run("list all T1 from eastern region")
+        assert res.success is True
+        assert "FROM outlets" in res.sql
+        assert "officer_id" not in res.sql
+        assert "assessed_amt" not in res.sql
+        assert "cluster_name" in res.sql or "tier" in res.sql
+
 
 # ===========================================================================
 # 3. Dynamic Discovery of a New Subject on SQLite Fixture

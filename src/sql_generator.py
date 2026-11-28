@@ -496,6 +496,15 @@ MANDATORY RULES:
                 from src.schema_context_builder import SchemaContext
                 retrieved_schema = SchemaContext(query=question, target_dialect=dialect)
             retrieved_schema.selected_table_names = list(candidate_tables)
+            if retrieved_schema.candidate_tables:
+                table_set = set(candidate_tables)
+                retrieved_schema.candidate_tables = [
+                    sec for sec in retrieved_schema.candidate_tables
+                    if sec.table_name in table_set
+                ]
+                retrieved_schema.candidate_tables.sort(
+                    key=lambda s: candidate_tables.index(s.table_name) if s.table_name in candidate_tables else 999
+                )
             if join_paths:
                 retrieved_schema.join_relationships = list(join_paths)
 
