@@ -107,7 +107,7 @@ class InteractiveConsole:
             # -------------------------------------------------------------
             console.print("\n")
             if res.success:
-                if res.raw_result is not None:
+                if res.raw_result is not None and len(res.rows) <= 1 and len(res.columns) <= 1:
                     metric_panel = (
                         f"[bold white]Computed Result:[/bold white] [bold green]{res.raw_result:.2f}%[/bold green]\n"
                         f"[dim]Metric Grain: Autonomous Calculation | Plausibility Bound: [0%, 100%][/dim]"
@@ -191,7 +191,7 @@ class InteractiveConsole:
             # -------------------------------------------------------------
             console.print("\n")
             if debug_res.success:
-                if debug_res.raw_result is not None:
+                if debug_res.raw_result is not None and len(debug_res.rows) <= 1 and len(debug_res.columns) <= 1:
                     contract_name = (
                         debug_res.semantic_report.detected_grain
                         if debug_res.semantic_report

@@ -355,7 +355,7 @@ class LangChainText2SQLAgent:
             columns = exec_res.get("columns", [])
             row_count = len(rows)
             raw_result = None
-            if rows:
+            if rows and len(rows) == 1 and len(columns) == 1:
                 first_v = list(rows[0].values())[0]
                 try:
                     raw_result = float(first_v) if first_v is not None else None

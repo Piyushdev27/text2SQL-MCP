@@ -373,7 +373,7 @@ class ExecutionGroundedDebugger:
             rows = exec_res.get("rows", [])
             cols = exec_res.get("columns", [])
             raw_numeric: Optional[float] = None
-            if rows:
+            if rows and len(rows) == 1 and len(cols) == 1:
                 first_val = list(rows[0].values())[0]
                 try:
                     raw_numeric = float(first_val) if first_val is not None else None
