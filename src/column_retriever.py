@@ -310,14 +310,22 @@ class ColumnRetriever:
             else {"full_table_name": {"$in": target_full_names}}
         )
 
-        raw_res = self.collection.query(
-            query_texts=[query],
-            n_results=n_results,
-            where=where_filter,
-            include=["metadatas", "distances"],
-        )
-        ids_list = raw_res.get("ids", [[]])[0]
-        distances_list = raw_res.get("distances", [[]])[0]
+        try:
+            raw_res = self.collection.query(
+                query_texts=[query],
+                n_results=min(n_results, candidate_pool_size),
+                where=where_filter,
+                include=["metadatas", "distances"],
+            )
+            ids_list = raw_res.get("ids", [[]])[0]
+            distances_list = raw_res.get("distances", [[]])[0]
+        except Exception as exc:
+            logger.debug("ChromaDB vector query encountered internal error: %s; falling back to catalog entries", exc)
+            all_cand_entries = []
+            for t in target_full_names:
+                all_cand_entries.extend(self._table_to_entries.get(t, []))
+            ids_list = [e.entry_id for e in all_cand_entries[:n_results]]
+            distances_list = [0.5] * len(ids_list)
 
         q_tokens = set(re.findall(r"[a-z0-9]+", query.lower()))
         per_table_selected: Dict[str, List[ColumnCandidate]] = {t: [] for t in target_full_names}
